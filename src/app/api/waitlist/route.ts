@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { d1Store, memoryStore } from "@/lib/waitlist-guard.mjs";
+import { d1StoreFor, memoryStore } from "@/lib/waitlist-guard.mjs";
 import { handleWaitlist, pickEnv } from "@/lib/waitlist-flow.mjs";
 
 // Fallback store: used only when the WAITLIST_DB binding is missing (the flow then alerts "no-durable-store").
@@ -22,9 +22,12 @@ function cf(): { env: Record<string, unknown>; waitUntil?: (p: Promise<unknown>)
 export async function POST(req: NextRequest) {
   try {
     const { env, waitUntil } = cf();
-    const db = env.WAITLIST_DB as Parameters<typeof d1Store>[0] | undefined;
+    const db = env.WAITLIST_DB as Parameters<typeof d1StoreFor>[0] | undefined;
     // Only Cloudflare's own header is trusted; without it every request shares one bucket.
     const ip = req.headers.get("cf-connecting-ip") ?? "no-cf-ip";
+    if (Number(req.headers.get("content-length") || 0) > MAX_BODY) {
+      return NextResponse.json({ error: "Valid email required" }, { status: 413 });
+    }
     const raw = await req.text();
     let body: unknown = null;
     if (raw.length <= MAX_BODY) {
@@ -36,7 +39,7 @@ export async function POST(req: NextRequest) {
     }
 
     const r = await handleWaitlist({
-      store: db ? d1Store(db) : fallbackStore,
+      store: db ? d1StoreFor(db) : fallbackStore,
       env: pickEnv(env),
       site: "DawnBrief",
       from: "DawnBrief <onboarding@resend.dev>",
