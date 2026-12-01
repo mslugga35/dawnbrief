@@ -1,12 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
-import { guardSignup, markNotified, memoryStore } from "@/lib/waitlist-guard.mjs";
+import { memoryStore } from "@/lib/waitlist-guard.mjs";
+import { handleWaitlist } from "@/lib/waitlist-flow.mjs";
 
-// Per-instance store: limits hold while the instance lives (see src/lib/waitlist-guard.mjs for the numbers).
-const store = memoryStore();
+// Fallback store: used only when the WAITLIST_KV binding is missing (the flow then alerts "no-durable-store").
+const fallbackStore = memoryStore();
+
+type KV = { get(k: string): Promise<string | null>; put(k: string, v: string, o?: { expirationTtl?: number }): Promise<void> };
+
+/** Cloudflare Pages bindings: next-on-pages keeps the request context under this global symbol; vars are also on process.env. */
+function cfEnv(): Record<string, unknown> {
+  const ctx = (globalThis as Record<symbol, { env?: Record<string, unknown> } | undefined>)[Symbol.for("__cloudflare-request-context__")];
+  return { ...process.env, ...(ctx?.env ?? {}) };
+}
 
 export async function POST(req: NextRequest) {
   try {
+    const env = cfEnv();
+    const kv = env.WAITLIST_KV as KV | undefined;
     const ip =
+      req.headers.get("cf-connecting-ip") ??
       req.headers.get("x-real-ip") ??
       req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
       "unknown";
@@ -17,43 +29,19 @@ export async function POST(req: NextRequest) {
       body = null;
     }
 
-    const verdict = await guardSignup({ body, ip, store });
-    if (verdict.status !== 200) {
-      return NextResponse.json(verdict.body, { status: verdict.status });
-    }
-
-    const resendKey = process.env.RESEND_API_KEY;
-    const notifyEmail = process.env.WAITLIST_NOTIFY_EMAIL;
-
-    if (verdict.notify && resendKey && notifyEmail) {
-      const res = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${resendKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from: "DawnBrief <onboarding@resend.dev>",
-          to: notifyEmail,
-          subject: `[DawnBrief Waitlist] ${verdict.email}`,
-          text: `New waitlist signup: ${verdict.email}\nTime: ${new Date().toISOString()}`,
-        }),
-      });
-      if (res.ok) {
-        await markNotified({ store, key: verdict.key });
-      } else {
-        console.error("Resend failed:", res.status);
-      }
-    } else if (!verdict.notify) {
-      console.log(`[waitlist] accepted without notification (${verdict.reason})`);
-    }
-
-    return NextResponse.json(verdict.body);
+    const r = await handleWaitlist({
+      store: kv ?? fallbackStore,
+      durable: !!kv,
+      env,
+      site: "DawnBrief",
+      from: "DawnBrief <onboarding@resend.dev>",
+      ip,
+      body,
+    });
+    console.log(`[waitlist] ${r.log}`);
+    return NextResponse.json(r.body, { status: r.status });
   } catch (error) {
     console.error("Waitlist error:", error);
-    return NextResponse.json(
-      { error: "Failed to join waitlist" },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: "Failed to join waitlist" }, { status: 500 });
   }
 }
