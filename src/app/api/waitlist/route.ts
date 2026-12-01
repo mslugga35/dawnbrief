@@ -1,47 +1,31 @@
 import { NextRequest, NextResponse } from "next/server";
+import { guardSignup, markNotified, memoryStore } from "@/lib/waitlist-guard.mjs";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-// Rate limiter: 3 requests per minute per IP
-const RATE_LIMIT = 3;
-const RATE_WINDOW_MS = 60_000;
-const rateMap = new Map<string, { count: number; resetAt: number }>();
-
-function isRateLimited(ip: string): boolean {
-  const now = Date.now();
-  const entry = rateMap.get(ip);
-  if (!entry || now > entry.resetAt) {
-    rateMap.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    return false;
-  }
-  entry.count++;
-  return entry.count > RATE_LIMIT;
-}
+// Per-instance store: limits hold while the instance lives (see src/lib/waitlist-guard.mjs for the numbers).
+const store = memoryStore();
 
 export async function POST(req: NextRequest) {
   try {
-    const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "unknown";
-    if (isRateLimited(ip)) {
-      return NextResponse.json(
-        { error: "Too many requests. Try again in a minute." },
-        { status: 429 }
-      );
+    const ip =
+      req.headers.get("x-real-ip") ??
+      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
+      "unknown";
+    let body: unknown = null;
+    try {
+      body = await req.json();
+    } catch {
+      body = null;
     }
 
-    const { email } = await req.json();
-
-    if (!email || typeof email !== "string" || !EMAIL_RE.test(email.trim())) {
-      return NextResponse.json(
-        { error: "Valid email required" },
-        { status: 400 }
-      );
+    const verdict = await guardSignup({ body, ip, store });
+    if (verdict.status !== 200) {
+      return NextResponse.json(verdict.body, { status: verdict.status });
     }
 
-    const sanitized = email.trim().toLowerCase().slice(0, 254);
     const resendKey = process.env.RESEND_API_KEY;
     const notifyEmail = process.env.WAITLIST_NOTIFY_EMAIL;
 
-    if (resendKey && notifyEmail) {
+    if (verdict.notify && resendKey && notifyEmail) {
       const res = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
@@ -51,19 +35,20 @@ export async function POST(req: NextRequest) {
         body: JSON.stringify({
           from: "DawnBrief <onboarding@resend.dev>",
           to: notifyEmail,
-          subject: `[DawnBrief Waitlist] ${sanitized}`,
-          text: `New waitlist signup: ${sanitized}\nTime: ${new Date().toISOString()}`,
+          subject: `[DawnBrief Waitlist] ${verdict.email}`,
+          text: `New waitlist signup: ${verdict.email}\nTime: ${new Date().toISOString()}`,
         }),
       });
-      if (!res.ok) {
-        console.error("Resend failed:", res.status, await res.text().catch(() => ""));
+      if (res.ok) {
+        await markNotified({ store, key: verdict.key });
+      } else {
+        console.error("Resend failed:", res.status);
       }
+    } else if (!verdict.notify) {
+      console.log(`[waitlist] accepted without notification (${verdict.reason})`);
     }
 
-    if (process.env.NODE_ENV !== "production") {
-      console.log(`[waitlist] new signup`);
-    }
-    return NextResponse.json({ message: "You're on the list!" });
+    return NextResponse.json(verdict.body);
   } catch (error) {
     console.error("Waitlist error:", error);
     return NextResponse.json(
