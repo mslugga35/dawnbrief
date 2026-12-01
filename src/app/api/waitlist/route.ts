@@ -1,47 +1,55 @@
 import { NextRequest, NextResponse } from "next/server";
-import { memoryStore } from "@/lib/waitlist-guard.mjs";
-import { handleWaitlist } from "@/lib/waitlist-flow.mjs";
+import { d1Store, memoryStore } from "@/lib/waitlist-guard.mjs";
+import { handleWaitlist, pickEnv } from "@/lib/waitlist-flow.mjs";
 
-// Fallback store: used only when the WAITLIST_KV binding is missing (the flow then alerts "no-durable-store").
+// Fallback store: used only when the WAITLIST_DB binding is missing (the flow then alerts "no-durable-store").
 const fallbackStore = memoryStore();
+const MAX_BODY = 4096;
 
-type KV = { get(k: string): Promise<string | null>; put(k: string, v: string, o?: { expirationTtl?: number }): Promise<void> };
+type CfCtx = { env?: Record<string, unknown>; ctx?: { waitUntil?(p: Promise<unknown>): void } };
 
-/** Cloudflare Pages bindings: next-on-pages keeps the request context under this global symbol; vars are also on process.env. */
-function cfEnv(): Record<string, unknown> {
-  const ctx = (globalThis as Record<symbol, { env?: Record<string, unknown> } | undefined>)[Symbol.for("__cloudflare-request-context__")];
-  return { ...process.env, ...(ctx?.env ?? {}) };
+/**
+ * Cloudflare Pages bindings + waitUntil. next-on-pages keeps the request context under
+ * Symbol.for("__cloudflare-request-context__"); OpenNext under Symbol.for("__cloudflare-context__").
+ * Plain vars are also on process.env. The live log line says durable=true once the D1 binding is found.
+ */
+function cf(): { env: Record<string, unknown>; waitUntil?: (p: Promise<unknown>) => void } {
+  const g = globalThis as Record<symbol, CfCtx | undefined>;
+  const c = g[Symbol.for("__cloudflare-request-context__")] ?? g[Symbol.for("__cloudflare-context__")];
+  return { env: { ...process.env, ...(c?.env ?? {}) }, waitUntil: c?.ctx?.waitUntil?.bind(c.ctx) };
 }
 
 export async function POST(req: NextRequest) {
   try {
-    const env = cfEnv();
-    const kv = env.WAITLIST_KV as KV | undefined;
-    const ip =
-      req.headers.get("cf-connecting-ip") ??
-      req.headers.get("x-real-ip") ??
-      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-      "unknown";
+    const { env, waitUntil } = cf();
+    const db = env.WAITLIST_DB as Parameters<typeof d1Store>[0] | undefined;
+    // Only Cloudflare's own header is trusted; without it every request shares one bucket.
+    const ip = req.headers.get("cf-connecting-ip") ?? "no-cf-ip";
+    const raw = await req.text();
     let body: unknown = null;
-    try {
-      body = await req.json();
-    } catch {
-      body = null;
+    if (raw.length <= MAX_BODY) {
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        body = null;
+      }
     }
 
     const r = await handleWaitlist({
-      store: kv ?? fallbackStore,
-      durable: !!kv,
-      env,
+      store: db ? d1Store(db) : fallbackStore,
+      env: pickEnv(env),
       site: "DawnBrief",
       from: "DawnBrief <onboarding@resend.dev>",
       ip,
       body,
     });
     console.log(`[waitlist] ${r.log}`);
+    const pending = r.flush().catch(() => undefined);
+    if (waitUntil) waitUntil(pending);
+    else await pending;
     return NextResponse.json(r.body, { status: r.status });
   } catch (error) {
-    console.error("Waitlist error:", error);
+    console.error("Waitlist error:", error instanceof Error ? error.name : "unknown");
     return NextResponse.json({ error: "Failed to join waitlist" }, { status: 500 });
   }
 }
