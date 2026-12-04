@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { d1StoreFor, memoryStore } from "@/lib/waitlist-guard.mjs";
+import { d1StoreFor, readJson } from "@/lib/waitlist-guard.mjs";
 import { handleWaitlist, pickEnv } from "@/lib/waitlist-flow.mjs";
 
-// Fallback store: used only when the WAITLIST_DB binding is missing (the flow then alerts "no-durable-store").
-const fallbackStore = memoryStore();
 const MAX_BODY = 4096;
 
 type CfCtx = { env?: Record<string, unknown>; ctx?: { waitUntil?(p: Promise<unknown>): void } };
@@ -28,18 +26,10 @@ export async function POST(req: NextRequest) {
     if (Number(req.headers.get("content-length") || 0) > MAX_BODY) {
       return NextResponse.json({ error: "Valid email required" }, { status: 413 });
     }
-    const raw = await req.text();
-    let body: unknown = null;
-    if (raw.length <= MAX_BODY) {
-      try {
-        body = JSON.parse(raw);
-      } catch {
-        body = null;
-      }
-    }
+    const body: unknown = await readJson(req, MAX_BODY);
 
     const r = await handleWaitlist({
-      store: db ? d1StoreFor(db) : fallbackStore,
+      store: db ? d1StoreFor(db) : null,
       env: pickEnv(env),
       site: "DawnBrief",
       from: "DawnBrief <onboarding@resend.dev>",
